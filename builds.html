@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>HMTB</title>
+<!--
+  HUD Mod "Top builds" page. The build browser popup script (hud_mod_top_builds.js) loads this
+  page in a hidden game browser panel (CitadelHTMLPanel). It does two jobs:
+    - reads/writes the same saved keys as store.html (same site, so same localStorage "chud:" keys)
+    - fetches the most used builds for a hero from api.deadlock-api.com (CORS is open there)
+
+  Protocol (same as store.html, title prefix "HMTB|"):
+    page loaded               -> title "HMTB|ready|<number of saved keys>"   (or "HMTB|noLS|<error>")
+    #<json {id,op,key,val}>   -> op "get": {ok, val}   op "set": {ok}
+    #<json {id,op:"top",hero,rank}> -> {ok, hero, rank, fetched, builds:[{id,n,a,an,u,m,p,w}]}
+                                 (n name, a author account id, an author name, u last updated
+                                  unix time, m matches, p players, w wins; last 30 days)
+    reply                     -> encodeURIComponent(JSON) in parts of PART chars,
+                                 title "HMTB|<id>|<part>|<total>|<data>"
+    #<json {id,op:"part",part}> -> the next part of that reply
+-->
+</head>
+<body>
+<script>
+(function () {
+    "use strict";
+    var PART = 1200;
+    var PREFIX = "chud:";
+    var TMP = "hmtbtmp:reply";   // last reply, in case the browser reloads the page between parts
+    var API = "https://api.deadlock-api.com";
+    var TOP_USED = 40;           // most used builds to fetch names for
+    var TOP_WIN = 20;            // best win rate builds (with WIN_MIN matches) to fetch names for
+    var WIN_MIN = 100;
+    var BATCH = 8;               // build detail calls in flight at once (API takes one id per call)
+    var last = null;              // {id, parts}
+    var busy = {};                // top requests being fetched, by id
+    var ls = null;
+
+    function title(t) { document.title = t; }
+
+    function keep(reply) {
+        last = reply;
+        try { ls.setItem(TMP, JSON.stringify(reply)); } catch (e) { /* memory copy is enough */ }
+    }
+    function lastReply(id) {
+        if (last && last.id === id) return last;
+        try {
+            var r = JSON.parse(ls.getItem(TMP));
+            if (r && r.id === id) return (last = r);
+        } catch (e) { /* none */ }
+        return null;
+    }
+
+    function send(reply, part) {
+        if (part >= reply.parts.length) part = reply.parts.length - 1;
+        title("HMTB|" + reply.id + "|" + part + "|" + reply.parts.length + "|" + reply.parts[part]);
+    }
+
+    function answer(id, res) {
+        var enc = encodeURIComponent(JSON.stringify(res));
+        var parts = [];
+        for (var i = 0; i < enc.length; i += PART) {
+            var end = Math.min(enc.length, i + PART);
+            // never cut a %XX escape in half
+            var pct = enc.lastIndexOf("%", end - 1);
+            if (pct > i && pct > end - 3 && end < enc.length) end = pct;
+            parts.push(enc.slice(i, end));
+            i = end - PART;
+        }
+        if (!parts.length) parts.push("");
+        var reply = { id: id, parts: parts };
+        if (parts.length > 1) keep(reply);
+        send(reply, 0);
+    }
+
+    // ---------------------------------------------------------------- top builds
+    function getJSON(path) {
+        return fetch(API + path, { cache: "no-store" }).then(function (r) {
+            if (!r.ok) throw new Error("HTTP " + r.status + " for " + path.split("?")[0]);
+            return r.json();
+        });
+    }
+
+    function pickIds(stats) {
+        var used = stats.slice().sort(function (a, b) { return b.matches - a.matches; }).slice(0, TOP_USED);
+        var win = stats.filter(function (s) { return s.matches >= WIN_MIN; })
+            .sort(function (a, b) { return b.wins / b.matches - a.wins / a.matches; }).slice(0, TOP_WIN);
+        var seen = {}, out = [];
+        used.concat(win).forEach(function (s) {
+            if (!seen[s.hero_build_id]) { seen[s.hero_build_id] = true; out.push(s); }
+        });
+        return out;
+    }
+
+    function details(ids) {
+        var found = {}, i = 0;
+        function next() {
+            if (i >= ids.length) return Promise.resolve();
+            var chunk = ids.slice(i, i + BATCH);
+            i += BATCH;
+            return Promise.all(chunk.map(function (id) {
+                return getJSON("/v1/builds?build_id=" + id + "&only_latest=true").then(function (list) {
+                    var hb = list && list[0] && list[0].hero_build;
+                    if (hb) found[id] = hb;
+                }, function () { /* one missing build is fine */ });
+            })).then(next);
+        }
+        return next().then(function () { return found; });
+    }
+
+    function names(accounts) {
+        if (!accounts.length) return Promise.resolve({});
+        return getJSON("/v1/players/steam?account_ids=" + accounts.join(",")).then(function (list) {
+            var out = {};
+            (list || []).forEach(function (p) { if (p && p.account_id) out[p.account_id] = p.personaname || ""; });
+            return out;
+        }, function () { return {}; });
+    }
+
+    function top(msg) {
+        var hero = msg.hero | 0, rank = msg.rank | 0;
+        if (!(hero > 0)) return Promise.resolve({ ok: false, err: "no hero" });
+        var q = "/v1/analytics/hero-build-stats?hero_ids=" + hero + "&min_matches=20";
+        if (rank > 0) q += "&min_average_badge=" + rank;
+        var stats, info;
+        return getJSON(q).then(function (list) {
+            stats = pickIds(Array.isArray(list) ? list : []);
+            return details(stats.map(function (s) { return s.hero_build_id; }));
+        }).then(function (found) {
+            info = found;
+            var acc = {};
+            Object.keys(found).forEach(function (id) { if (found[id].author_account_id) acc[found[id].author_account_id] = true; });
+            return names(Object.keys(acc));
+        }).then(function (who) {
+            var builds = [];
+            stats.forEach(function (s) {
+                var hb = info[s.hero_build_id];
+                if (!hb) return;
+                builds.push({
+                    id: s.hero_build_id, n: hb.name || "", a: hb.author_account_id || 0,
+                    an: who[hb.author_account_id] || "", u: hb.last_updated_timestamp || 0,
+                    m: s.matches, p: s.players, w: s.wins
+                });
+            });
+            return { ok: true, hero: hero, rank: rank, fetched: Date.now(), builds: builds };
+        });
+    }
+
+    function handle(hash) {
+        if (!hash || hash.length < 2) return;
+        var msg;
+        try { msg = JSON.parse(decodeURIComponent(hash.slice(1))); } catch (e) { return; }
+        if (!msg || typeof msg.id !== "number") return;
+        var res;
+        try {
+            if (msg.op === "part") {
+                var r = lastReply(msg.id);
+                if (r) { send(r, msg.part | 0); return; }
+                res = { ok: false, err: "reply gone" };
+            } else if (msg.op === "get") {
+                res = { ok: true, val: ls.getItem(PREFIX + msg.key) };
+            } else if (msg.op === "set") {
+                ls.setItem(PREFIX + msg.key, String(msg.val));
+                res = { ok: true };
+            } else if (msg.op === "top") {
+                if (busy[msg.id]) return;   // same request seen twice
+                busy[msg.id] = true;
+                top(msg).then(function (out) { answer(msg.id, out); }, function (e) {
+                    answer(msg.id, { ok: false, err: String(e && e.message || e) });
+                }).then(function () { delete busy[msg.id]; });
+                return;
+            } else {
+                res = { ok: false, err: "unknown op " + msg.op };
+            }
+        } catch (e) {
+            res = { ok: false, err: String(e && e.message || e) };
+        }
+        answer(msg.id, res);
+    }
+
+    try {
+        ls = window.localStorage;
+        ls.setItem(PREFIX + "~probe", "1");
+        ls.removeItem(PREFIX + "~probe");
+    } catch (e) {
+        title("HMTB|noLS|" + encodeURIComponent(String(e && e.message || e)));
+        return;
+    }
+
+    window.addEventListener("hashchange", function () { handle(location.hash); });
+
+    // A request that arrives as a full page load (not a hash change) is answered straight away.
+    if (location.hash.length > 1) handle(location.hash);
+    else {
+        var n = 0;
+        for (var i = 0; i < ls.length; i++) if (ls.key(i).indexOf(PREFIX) === 0) n++;
+        title("HMTB|ready|" + n);
+    }
+
+    // test hook (node mock only)
+    if (window.__HMTB_PAGE_TEST__) { window.__HMTB_PAGE_TEST__.handle = handle; window.__HMTB_PAGE_TEST__.top = top; }
+})();
+</script>
+</body>
+</html>
