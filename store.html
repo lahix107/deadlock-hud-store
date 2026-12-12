@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>CHUD</title>
+<!--
+  Crosshair HUD storage page. The mod loads this file in a hidden 2 px game browser panel
+  (CitadelHTMLPanel) because Panorama has no storage of its own.
+
+  Protocol (the mod's Store object in crosshair_hud.js):
+    page loaded            -> title "CHUD|ready|<number of saved keys>"   (or "CHUD|noLS|<error>")
+    #<json {id,op,key,val}> -> op "get": {ok, val}   op "set": {ok}
+    reply                  -> encodeURIComponent(JSON) in parts of PART chars,
+                              title "CHUD|<id>|<part>|<total>|<data>"
+    #<json {id,op:"part",part}> -> the next part of that reply
+  Keys are stored as "chud:<key>" in localStorage.
+-->
+</head>
+<body>
+<script>
+(function () {
+    "use strict";
+    var PART = 1200;
+    var PREFIX = "chud:";
+    var TMP = "chudtmp:reply";   // last reply, in case the browser reloads the page between parts
+    var last = null;              // {id, parts}
+    var ls = null;
+
+    function title(t) { document.title = t; }
+
+    function keep(reply) {
+        last = reply;
+        try { ls.setItem(TMP, JSON.stringify(reply)); } catch (e) { /* memory copy is enough */ }
+    }
+    function lastReply(id) {
+        if (last && last.id === id) return last;
+        try {
+            var r = JSON.parse(ls.getItem(TMP));
+            if (r && r.id === id) return (last = r);
+        } catch (e) { /* none */ }
+        return null;
+    }
+
+    function send(reply, part) {
+        if (part >= reply.parts.length) part = reply.parts.length - 1;
+        title("CHUD|" + reply.id + "|" + part + "|" + reply.parts.length + "|" + reply.parts[part]);
+    }
+
+    function answer(id, res) {
+        var enc = encodeURIComponent(JSON.stringify(res));
+        var parts = [];
+        for (var i = 0; i < enc.length; i += PART) {
+            var end = Math.min(enc.length, i + PART);
+            // never cut a %XX escape in half
+            var pct = enc.lastIndexOf("%", end - 1);
+            if (pct > i && pct > end - 3 && end < enc.length) end = pct;
+            parts.push(enc.slice(i, end));
+            i = end - PART;
+        }
+        if (!parts.length) parts.push("");
+        var reply = { id: id, parts: parts };
+        if (parts.length > 1) keep(reply);
+        send(reply, 0);
+    }
+
+    function handle(hash) {
+        if (!hash || hash.length < 2) return;
+        var msg;
+        try { msg = JSON.parse(decodeURIComponent(hash.slice(1))); } catch (e) { return; }
+        if (!msg || typeof msg.id !== "number") return;
+        var res;
+        try {
+            if (msg.op === "part") {
+                var r = lastReply(msg.id);
+                if (r) { send(r, msg.part | 0); return; }
+                res = { ok: false, err: "reply gone" };
+            } else if (msg.op === "get") {
+                res = { ok: true, val: ls.getItem(PREFIX + msg.key) };
+            } else if (msg.op === "set") {
+                ls.setItem(PREFIX + msg.key, String(msg.val));
+                res = { ok: true };
+            } else {
+                res = { ok: false, err: "unknown op " + msg.op };
+            }
+        } catch (e) {
+            res = { ok: false, err: String(e && e.message || e) };
+        }
+        answer(msg.id, res);
+    }
+
+    try {
+        ls = window.localStorage;
+        ls.setItem(PREFIX + "~probe", "1");
+        ls.removeItem(PREFIX + "~probe");
+    } catch (e) {
+        title("CHUD|noLS|" + encodeURIComponent(String(e && e.message || e)));
+        return;
+    }
+
+    window.addEventListener("hashchange", function () { handle(location.hash); });
+
+    // A request that arrives as a full page load (not a hash change) is answered straight away.
+    if (location.hash.length > 1) handle(location.hash);
+    else {
+        var n = 0;
+        for (var i = 0; i < ls.length; i++) if (ls.key(i).indexOf(PREFIX) === 0) n++;
+        title("CHUD|ready|" + n);
+    }
+
+    // test hook (node mock only)
+    if (window.__CHUD_PAGE_TEST__) window.__CHUD_PAGE_TEST__.handle = handle;
+})();
+</script>
+</body>
+</html>
